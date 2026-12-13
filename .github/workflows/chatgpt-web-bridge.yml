@@ -1,0 +1,185 @@
+name: ChatGPT Web Bridge
+on:
+  push:
+    branches: [codex/chatgpt-web-bridge]
+    paths:
+      - 'chatgpt-web-bridge/**'
+      - '.github/workflows/chatgpt-web-bridge.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Qinglian operation
+        type: choice
+        options: [probe, deploy, publish, cloudflare_probe, browser_probe, browser_repair, bridge_stop, bridge_remove]
+        default: probe
+      proxy:
+        description: HTTPS proxy mode for deployment
+        type: choice
+        options: [auto, nginx, caddy, manual]
+        default: manual
+      admin_user:
+        description: Bridge username for a new installation
+        type: string
+        required: false
+      accept_11_byte_password:
+        description: Explicitly allow an 11-byte password at bootstrap
+        type: boolean
+        default: false
+      on_demand:
+        description: Start Chromium only when a remote client connects
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: chatgpt-web-bridge-qinglian-${{ inputs.mode == 'cloudflare_probe' && 'cloudflare-probe' || 'server' }}
+  cancel-in-progress: false
+jobs:
+  cloudflare:
+    if: github.ref_name == 'codex/chatgpt-web-bridge' && (github.event_name == 'push' || inputs.mode == 'cloudflare_probe')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: chatgpt-web-bridge/scripts
+      - name: Inspect Cloudflare access for the Bridge hostname
+        env:
+          QINGLIAN_CLOUDFLARE_TOKEN: ${{ secrets.QINGLIAN_CLOUDFLARE_TOKEN }}
+        run: python3 chatgpt-web-bridge/scripts/cloudflare_probe.py
+  verify:
+    if: github.event_name != 'workflow_dispatch' || (inputs.mode != 'cloudflare_probe' && inputs.mode != 'publish' && inputs.mode != 'browser_probe' && inputs.mode != 'browser_repair' && inputs.mode != 'bridge_stop' && inputs.mode != 'bridge_remove')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: chatgpt-web-bridge
+    steps:
+      - name: Verify deployment credential is available
+        if: inputs.mode == 'deploy'
+        working-directory: .
+        env:
+          BRIDGE_ADMIN_PASSWORD: ${{ secrets.CHATGPT_BRIDGE_PASSWORD }}
+          BRIDGE_ALLOW_11: ${{ inputs.accept_11_byte_password }}
+        run: |
+          python3 - <<'PY_PASSWORD'
+          import os
+          value = os.environ.get("BRIDGE_ADMIN_PASSWORD", "")
+          minimum = 11 if os.environ.get("BRIDGE_ALLOW_11") == "true" else 12
+          if not minimum <= len(value.encode()) <= 72 or "\n" in value or "\r" in value:
+              raise SystemExit("部署需要配置 CHATGPT_BRIDGE_PASSWORD Secret。")
+          PY_PASSWORD
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            chatgpt-web-bridge
+            qinglian/server/github
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: chatgpt-web-bridge/backend/go.sum
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: chatgpt-web-bridge/frontend/package-lock.json
+      - name: Verify Go and shell
+        run: |
+          go -C backend test -race ./...
+          go -C backend vet ./...
+          for path in scripts/*.sh browser/*.sh tests/*.sh; do bash -n "$path"; done
+      - name: Build reproducible inputs
+        run: bash scripts/build.sh
+      - name: Exercise isolated deployment lifecycle
+        run: python3 tests/deployment.py dist/chatgpt-web-bridge-linux-x86_64.tar.gz
+      - name: Test frontend against real backend
+        run: |
+          (cd frontend && npx --no-install playwright install --with-deps chromium)
+          BRIDGE_TEST_BASE_PATH=/codex bash tests/web.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: chatgpt-web-bridge-linux-x86_64
+          path: chatgpt-web-bridge/dist/*
+          if-no-files-found: error
+      - name: Configure SSH client
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_name == 'codex/chatgpt-web-bridge'
+        run: python3 -m pip install --disable-pip-version-check paramiko==3.5.1
+      - name: Qinglian server
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref_name == 'codex/chatgpt-web-bridge'
+        env:
+          BRIDGE_OPERATION: ${{ inputs.mode || 'probe' }}
+          BRIDGE_PROXY: ${{ inputs.proxy || 'auto' }}
+          BRIDGE_ON_DEMAND: ${{ inputs.on_demand }}
+          BRIDGE_ALLOW_11: ${{ inputs.accept_11_byte_password }}
+          BRIDGE_ADMIN_USER: ${{ inputs.admin_user || vars.CHATGPT_BRIDGE_ADMIN_USER }}
+          QINGLIAN_SSH_HOST: ${{ secrets.QINGLIAN_SSH_HOST }}
+          QINGLIAN_SSH_PORT: ${{ secrets.QINGLIAN_SSH_PORT }}
+          QINGLIAN_SSH_USER: ${{ secrets.QINGLIAN_SSH_USER }}
+          QINGLIAN_SSH_PASSWORD: ${{ secrets.QINGLIAN_SSH_PASSWORD }}
+          QINGLIAN_SSH_HOST_KEY: ${{ secrets.QINGLIAN_SSH_HOST_KEY }}
+          BRIDGE_ADMIN_PASSWORD: ${{ secrets.CHATGPT_BRIDGE_PASSWORD }}
+        run: python3 scripts/qinglian.py
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/chatgpt-web-bridge' && (inputs.mode == 'publish' || inputs.mode == 'bridge_remove')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    defaults:
+      run:
+        working-directory: chatgpt-web-bridge
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            chatgpt-web-bridge
+            qinglian/server/github
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        if: inputs.mode == 'publish'
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: chatgpt-web-bridge/backend/go.sum
+      - name: Verify and build the dedicated HTTPS ingress
+        if: inputs.mode == 'publish'
+        run: |
+          go -C backend test ./cmd/codex-ingress
+          mkdir -p dist
+          CGO_ENABLED=0 go -C backend build -trimpath -ldflags='-s -w' -o ../dist/codex-ingress ./cmd/codex-ingress
+      - run: python3 -m pip install --disable-pip-version-check paramiko==3.5.1
+      - name: Maintain only the Codex path
+        env:
+          QINGLIAN_SSH_HOST: ${{ secrets.QINGLIAN_SSH_HOST }}
+          QINGLIAN_SSH_PORT: ${{ secrets.QINGLIAN_SSH_PORT }}
+          QINGLIAN_SSH_USER: ${{ secrets.QINGLIAN_SSH_USER }}
+          QINGLIAN_SSH_PASSWORD: ${{ secrets.QINGLIAN_SSH_PASSWORD }}
+          QINGLIAN_SSH_HOST_KEY: ${{ secrets.QINGLIAN_SSH_HOST_KEY }}
+          QINGLIAN_CLOUDFLARE_TOKEN: ${{ secrets.QINGLIAN_CLOUDFLARE_TOKEN }}
+          BRIDGE_INGRESS_MODE: ${{ inputs.mode }}
+        run: python3 scripts/publish_codex.py
+
+  browser-probe:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/chatgpt-web-bridge' && (inputs.mode == 'browser_probe' || inputs.mode == 'browser_repair' || inputs.mode == 'bridge_stop')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    defaults:
+      run:
+        working-directory: chatgpt-web-bridge
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            chatgpt-web-bridge
+            qinglian/server/github
+      - run: python3 -m pip install --disable-pip-version-check paramiko==3.5.1
+      - name: Maintain only the isolated Bridge services
+        env:
+          QINGLIAN_SSH_HOST: ${{ secrets.QINGLIAN_SSH_HOST }}
+          QINGLIAN_SSH_PORT: ${{ secrets.QINGLIAN_SSH_PORT }}
+          QINGLIAN_SSH_USER: ${{ secrets.QINGLIAN_SSH_USER }}
+          QINGLIAN_SSH_PASSWORD: ${{ secrets.QINGLIAN_SSH_PASSWORD }}
+          QINGLIAN_SSH_HOST_KEY: ${{ secrets.QINGLIAN_SSH_HOST_KEY }}
+          BRIDGE_BROWSER_MODE: ${{ inputs.mode }}
+        run: python3 scripts/browser_probe.py
